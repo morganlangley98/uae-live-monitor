@@ -25,8 +25,15 @@
     .kpi .val { font-size:1.35rem; font-weight:700; margin-top:4px; font-variant-numeric:tabular-nums; }
     .kpi .hint { font-size:0.78rem; color:var(--muted); margin-top:2px; }
     .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:16px; }
-    .card h2 { margin:0 0 10px 0; font-size:1rem; }
+    .card-head { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:baseline; gap:8px; margin-bottom:10px; }
+    .card h2 { margin:0; font-size:1rem; }
+    .legend { font-size:0.78rem; color:var(--muted); display:flex; flex-wrap:wrap; gap:12px; align-items:center; }
+    .dot { display:inline-block; width:9px; height:9px; border-radius:50%; background:#38BDF8; border:2px solid #FFFFFF; box-shadow:0 0 0 1px #0F172A; vertical-align:middle; margin-right:4px; }
+    .xmark { color:#F87171; font-weight:800; margin-right:3px; }
     .chart-box { position:relative; height:260px; }
+    .spec-box { position:relative; height:250px; width:100%; }
+    #cSpec { width:100%; height:100%; display:block; border-radius:8px; cursor:crosshair; }
+    .spec-readout { margin-top:8px; padding:7px 10px; border-radius:8px; background:#F4F6F4; font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:0.78rem; color:var(--ink); min-height:30px; display:flex; align-items:center; }
   </style>
 </head>
 <body>
@@ -51,26 +58,47 @@
   </section>
 
   <section class="card">
-    <h2>1. Acoustic Activity (Clean UAE per Window & Cumulative Curve)</h2>
+    <div class="card-head">
+      <h2>1. Acoustic Activity (Clean UAE per Window & Cumulative Curve)</h2>
+    </div>
     <div class="chart-box"><canvas id="cUae"></canvas></div>
   </section>
 
   <section class="card">
-    <h2>2. Microclimate (Temperature, RH & VPD)</h2>
+    <div class="card-head">
+      <h2>2. Live UAE Candidate Spectrogram (3-Band Energy Heatmap & Dominant kHz)</h2>
+      <div class="legend">
+        <span><span class="dot"></span>Clean UAE dom_kHz</span>
+        <span><span class="xmark">&times;</span>Non-clean / EMI trigger dom_kHz</span>
+      </div>
+    </div>
+    <div class="spec-box"><canvas id="cSpec"></canvas></div>
+    <div class="spec-readout" id="specReadout">Hover or tap any column to inspect band energies and dominant frequency.</div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>3. Microclimate (Temperature, RH & VPD)</h2>
+    </div>
     <div class="chart-box"><canvas id="cEnv"></canvas></div>
   </section>
 
   <section class="card">
-    <h2>3. Sensor & Radio Health (Noise Floor, Dominant Freq & RSSI)</h2>
+    <div class="card-head">
+      <h2>4. Sensor & Radio Health (Noise Floor & RSSI)</h2>
+    </div>
     <div class="chart-box"><canvas id="cHealth"></canvas></div>
   </section>
 </div>
 
 <script>
-const GIST_ID = "7a502d876acadb267b806d02c57cdda8";
-const POLL_MS = 90000; // 90 s keeps well within GitHub's 60 req/hr unauthenticated limit
+const GIST_ID = "PASTE_YOUR_GIST_ID_HERE";
+const POLL_MS = 90000; // 90 s stays safely inside GitHub's 60 req/hr unauthenticated limit
 
 let charts = {};
+let lastPts = [];
+let specLayout = null;
+let hoveredIdx = -1;
 
 function fmtTime(iso) {
   const d = new Date(iso);
@@ -82,11 +110,244 @@ function makeChart(id, cfg) {
   charts[id] = new Chart(document.getElementById(id), cfg);
 }
 
+// Perceptual dark-navy -> purple -> magenta -> orange -> yellow colormap
+function infernoRGB(t) {
+  const x = Math.max(0, Math.min(1, t));
+  const stops = [
+    [0.00, [12, 17, 29]],
+    [0.25, [72, 24, 106]],
+    [0.55, [182, 54, 121]],
+    [0.80, [247, 132, 42]],
+    [1.00, [252, 244, 152]]
+  ];
+  for (let i = 0; i < stops.length - 1; i++) {
+    const [p0, c0] = stops[i];
+    const [p1, c1] = stops[i + 1];
+    if (x <= p1) {
+      const u = (x - p0) / (p1 - p0);
+      const r = Math.round(c0[0] + u * (c1[0] - c0[0]));
+      const g = Math.round(c0[1] + u * (c1[1] - c0[1]));
+      const b = Math.round(c0[2] + u * (c1[2] - c0[2]));
+      return `rgb(${r},${g},${b})`;
+    }
+  }
+  return "rgb(252,244,152)";
+}
+
+function energyToNorm(val, maxE) {
+  if (!val || val <= 5) return 0;
+  return Math.log10(val / 5) / Math.log10(maxE / 5);
+}
+
+function drawSpectrogram(pts, hiIdx = -1) {
+  const canvas = document.getElementById("cSpec");
+  const rect = canvas.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(rect.width * dpr);
+  canvas.height = Math.round(rect.height * dpr);
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
+
+  const W = rect.width;
+  const H = rect.height;
+  const padL = 56, padR = 54, padT = 12, padB = 28;
+  const plotW = Math.max(10, W - padL - padR);
+  const plotH = Math.max(10, H - padT - padB);
+  const fMin = 40, fMax = 500;
+  const freqToY = f => padT + plotH * (1 - (Math.max(fMin, Math.min(fMax, f)) - fMin) / (fMax - fMin));
+
+  specLayout = { padL, padT, plotW, plotH, count: pts.length };
+
+  // Canvas backdrop
+  ctx.fillStyle = "#0C111D";
+  ctx.fillRect(0, 0, W, H);
+
+  if (!pts.length) {
+    ctx.fillStyle = "#94A3B8";
+    ctx.font = "13px -apple-system, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("Waiting for telemetry packets...", W / 2, H / 2);
+    return;
+  }
+
+  // Dynamic ceiling with 1500 floor so low-level noise stays dark until real hits arrive
+  let maxE = 1500;
+  for (const p of pts) {
+    maxE = Math.max(maxE, p.e_60_150 || 0, p.e_150_300 || 0, p.e_300_500 || 0);
+  }
+
+  const colW = plotW / pts.length;
+  const bands = [
+    { key: "e_60_150",  fLo: 60,  fHi: 150 },
+    { key: "e_150_300", fLo: 150, fHi: 300 },
+    { key: "e_300_500", fLo: 300, fHi: 500 }
+  ];
+
+  // 1. Draw 3-band heatmap columns
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    const x = padL + i * colW;
+    const drawW = Math.max(1, colW + 0.5);
+    for (const b of bands) {
+      const yTop = freqToY(b.fHi);
+      const yBot = freqToY(b.fLo);
+      ctx.fillStyle = infernoRGB(energyToNorm(p[b.key], maxE));
+      ctx.fillRect(x, yTop, drawW, Math.max(1, yBot - yTop));
+    }
+  }
+
+  // 2. Band boundary guide lines & Y-axis labels
+  ctx.strokeStyle = "rgba(255,255,255,0.16)";
+  ctx.lineWidth = 1;
+  ctx.setLineDash([3, 4]);
+  const yTicks = [60, 150, 300, 500];
+  ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+  ctx.fillStyle = "#CBD5E1";
+  ctx.textAlign = "right";
+  ctx.textBaseline = "middle";
+  for (const f of yTicks) {
+    const y = Math.round(freqToY(f)) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(padL + plotW, y);
+    ctx.stroke();
+    ctx.fillText(`${f}k`, padL - 6, y);
+  }
+  ctx.setLineDash([]);
+
+  // Subtle band region annotations on left edge inside plot
+  ctx.fillStyle = "rgba(255,255,255,0.34)";
+  ctx.font = "10px -apple-system, sans-serif";
+  ctx.textAlign = "left";
+  ctx.fillText("HF EMI (300-500 kHz)", padL + 6, freqToY(400));
+  ctx.fillText("Primary UAE (150-300 kHz)", padL + 6, freqToY(225));
+  ctx.fillText("Radial UAE (60-150 kHz)", padL + 6, freqToY(105));
+
+  // 3. Overlay dominant frequency markers
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    if (!p.dom_khz || p.dom_khz <= 0) continue;
+    const cx = padL + (i + 0.5) * colW;
+    const cy = freqToY(p.dom_khz);
+
+    if (p.uae_clean > 0) {
+      const r = Math.min(7.5, 3.5 + Math.sqrt(p.uae_clean) * 0.9);
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.fillStyle = "#38BDF8";
+      ctx.fill();
+      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = "#FFFFFF";
+      ctx.stroke();
+    } else if (p.trig_total > 0) {
+      const s = 4;
+      ctx.strokeStyle = "#F87171";
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.moveTo(cx - s, cy - s); ctx.lineTo(cx + s, cy + s);
+      ctx.moveTo(cx + s, cy - s); ctx.lineTo(cx - s, cy + s);
+      ctx.stroke();
+    }
+  }
+
+  // 4. Hovered column highlight
+  if (hiIdx >= 0 && hiIdx < pts.length) {
+    const hx = padL + hiIdx * colW;
+    ctx.strokeStyle = "rgba(255,255,255,0.85)";
+    ctx.lineWidth = 1.2;
+    ctx.strokeRect(hx + 0.5, padT + 0.5, Math.max(2, colW - 1), plotH - 1);
+  }
+
+  // 5. Plot border
+  ctx.strokeStyle = "rgba(255,255,255,0.22)";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(padL + 0.5, padT + 0.5, plotW - 1, plotH - 1);
+
+  // 6. X-axis time ticks
+  ctx.fillStyle = "#CBD5E1";
+  ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+  const maxTicks = Math.max(2, Math.floor(plotW / 85));
+  const step = Math.max(1, Math.ceil(pts.length / maxTicks));
+  for (let i = 0; i < pts.length; i += step) {
+    const cx = padL + (i + 0.5) * colW;
+    ctx.fillText(fmtTime(pts[i].ts_utc), cx, padT + plotH + 7);
+  }
+  if (pts.length > 1 && (pts.length - 1) % step !== 0) {
+    const cx = padL + (pts.length - 0.5) * colW;
+    if (cx > padL + plotW - 40) ctx.textAlign = "right";
+    ctx.fillText(fmtTime(pts[pts.length - 1].ts_utc), Math.min(cx, padL + plotW), padT + plotH + 7);
+  }
+
+  // 7. Right-side colorbar legend
+  const cbX = padL + plotW + 10;
+  const cbW = 10;
+  for (let py = 0; py < plotH; py++) {
+    const t = 1 - py / plotH;
+    ctx.fillStyle = infernoRGB(t);
+    ctx.fillRect(cbX, padT + py, cbW, 1.5);
+  }
+  ctx.strokeStyle = "rgba(255,255,255,0.25)";
+  ctx.strokeRect(cbX + 0.5, padT + 0.5, cbW - 1, plotH - 1);
+  ctx.fillStyle = "#94A3B8";
+  ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
+  ctx.fillText(`${Math.round(maxE)}`, cbX + cbW + 4, padT);
+  ctx.textBaseline = "middle";
+  ctx.fillText("E", cbX + cbW + 4, padT + plotH / 2);
+  ctx.textBaseline = "bottom";
+  ctx.fillText("0", cbX + cbW + 4, padT + plotH);
+}
+
+function inspectSpectrogram(clientX) {
+  if (!specLayout || !lastPts.length) return;
+  const canvas = document.getElementById("cSpec");
+  const rect = canvas.getBoundingClientRect();
+  const x = clientX - rect.left;
+  if (x < specLayout.padL || x > specLayout.padL + specLayout.plotW) {
+    if (hoveredIdx !== -1) {
+      hoveredIdx = -1;
+      drawSpectrogram(lastPts, -1);
+    }
+    return;
+  }
+  const idx = Math.min(lastPts.length - 1, Math.max(0, Math.floor(((x - specLayout.padL) / specLayout.plotW) * lastPts.length)));
+  if (idx !== hoveredIdx) {
+    hoveredIdx = idx;
+    drawSpectrogram(lastPts, idx);
+  }
+  const p = lastPts[idx];
+  const readout = document.getElementById("specReadout");
+  readout.textContent =
+    `#${p.seq} (${fmtTime(p.ts_utc)}) | UAE=${p.uae_clean}/${p.trig_total} | ` +
+    `peak=${p.max_peak_mv} mV | dom=${p.dom_khz.toFixed(1)} kHz | ` +
+    `E[60-150]=${p.e_60_150}  E[150-300]=${p.e_150_300}  E[300-500]=${p.e_300_500}`;
+}
+
+const specCanvas = document.getElementById("cSpec");
+specCanvas.addEventListener("mousemove", e => inspectSpectrogram(e.clientX));
+specCanvas.addEventListener("click", e => inspectSpectrogram(e.clientX));
+specCanvas.addEventListener("touchstart", e => {
+  if (e.touches.length) inspectSpectrogram(e.touches[0].clientX);
+}, { passive: true });
+specCanvas.addEventListener("mouseleave", () => {
+  hoveredIdx = -1;
+  drawSpectrogram(lastPts, -1);
+  document.getElementById("specReadout").textContent = "Hover or tap any column to inspect band energies and dominant frequency.";
+});
+window.addEventListener("resize", () => drawSpectrogram(lastPts, hoveredIdx));
+
 function render(data) {
   const pts = data.points || [];
+  lastPts = pts;
   if (data.node) document.getElementById("nodeTitle").textContent = data.node;
   if (!pts.length) {
     document.getElementById("statusPill").textContent = "Waiting for Packet #1";
+    drawSpectrogram([]);
     return;
   }
 
@@ -122,6 +383,8 @@ function render(data) {
     },
     options: { ...commonOpts, scales: { y: { beginAtZero:true, title:{display:true, text:"Hits / window"} }, y1: { position:"right", beginAtZero:true, grid:{drawOnChartArea:false}, title:{display:true, text:"Cumulative"} } } }
   });
+
+  drawSpectrogram(pts, hoveredIdx);
 
   makeChart("cEnv", {
     type: "line",
