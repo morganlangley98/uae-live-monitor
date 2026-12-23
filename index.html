@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>UAE Live Monitor</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+  <style>
+    :root { --bg:#FBFAF6; --card:#FFFFFF; --ink:#103B2F; --muted:#5B6E66; --accent:#5E8F3D; --line:#E3E7E2; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background:var(--bg); color:var(--ink); padding:20px; }
+    .wrap { max-width:1120px; margin:0 auto; }
+    header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; margin-bottom:18px; }
+    h1 { margin:0; font-size:1.35rem; letter-spacing:-0.01em; }
+    .sub { color:var(--muted); font-size:0.88rem; margin-top:2px; }
+    .controls { display:flex; align-items:center; gap:10px; }
+    .pill { padding:5px 11px; border-radius:999px; font-size:0.8rem; font-weight:600; background:#E8EFEA; color:var(--ink); }
+    .pill.live { background:#DFF2DF; color:#1B5E20; }
+    .pill.stale { background:#FCE8D5; color:#9A4D00; }
+    button { border:1px solid var(--line); background:var(--card); color:var(--ink); padding:6px 12px; border-radius:8px; cursor:pointer; font-weight:600; }
+    button:hover { background:#F2F5F2; }
+    .kpis { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px,1fr)); gap:12px; margin-bottom:18px; }
+    .kpi { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px 14px; }
+    .kpi .lbl { font-size:0.75rem; text-transform:uppercase; letter-spacing:0.04em; color:var(--muted); }
+    .kpi .val { font-size:1.35rem; font-weight:700; margin-top:4px; font-variant-numeric:tabular-nums; }
+    .kpi .hint { font-size:0.78rem; color:var(--muted); margin-top:2px; }
+    .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:16px; }
+    .card h2 { margin:0 0 10px 0; font-size:1rem; }
+    .chart-box { position:relative; height:260px; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1 id="nodeTitle">UAE Live Telemetry</h1>
+      <div class="sub" id="lastUpdated">Waiting for data...</div>
+    </div>
+    <div class="controls">
+      <span class="pill" id="statusPill">Loading</span>
+      <button onclick="refresh()">Refresh</button>
+    </div>
+  </header>
+
+  <section class="kpis">
+    <div class="kpi"><div class="lbl">Cumulative Clean UAE</div><div class="val" id="kCum">--</div><div class="hint" id="kWin">Last window: --</div></div>
+    <div class="kpi"><div class="lbl">Temp / RH</div><div class="val" id="kTemp">--</div><div class="hint" id="kRh">RH: --</div></div>
+    <div class="kpi"><div class="lbl">VPD</div><div class="val" id="kVpd">--</div><div class="hint">Driving tension (kPa)</div></div>
+    <div class="kpi"><div class="lbl">Noise Floor</div><div class="val" id="kNoise">--</div><div class="hint" id="kDom">Dom freq: --</div></div>
+    <div class="kpi"><div class="lbl">LoRa Link</div><div class="val" id="kRssi">--</div><div class="hint" id="kSnr">SNR: --</div></div>
+  </section>
+
+  <section class="card">
+    <h2>1. Acoustic Activity (Clean UAE per Window & Cumulative Curve)</h2>
+    <div class="chart-box"><canvas id="cUae"></canvas></div>
+  </section>
+
+  <section class="card">
+    <h2>2. Microclimate (Temperature, RH & VPD)</h2>
+    <div class="chart-box"><canvas id="cEnv"></canvas></div>
+  </section>
+
+  <section class="card">
+    <h2>3. Sensor & Radio Health (Noise Floor, Dominant Freq & RSSI)</h2>
+    <div class="chart-box"><canvas id="cHealth"></canvas></div>
+  </section>
+</div>
+
+<script>
+const GIST_ID = "7a502d876acadb267b806d02c57cdda8";
+const POLL_MS = 90000; // 90 s keeps well within GitHub's 60 req/hr unauthenticated limit
+
+let charts = {};
+
+function fmtTime(iso) {
+  const d = new Date(iso);
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+function makeChart(id, cfg) {
+  if (charts[id]) charts[id].destroy();
+  charts[id] = new Chart(document.getElementById(id), cfg);
+}
+
+function render(data) {
+  const pts = data.points || [];
+  if (data.node) document.getElementById("nodeTitle").textContent = data.node;
+  if (!pts.length) {
+    document.getElementById("statusPill").textContent = "Waiting for Packet #1";
+    return;
+  }
+
+  const last = pts[pts.length - 1];
+  const ageMin = (Date.now() - new Date(last.ts_utc).getTime()) / 60000;
+  const pill = document.getElementById("statusPill");
+  pill.className = "pill " + (ageMin < 15 ? "live" : "stale");
+  pill.textContent = ageMin < 15 ? `LIVE (${Math.max(0, Math.round(ageMin))}m ago)` : `STALE (${Math.round(ageMin)}m ago)`;
+  document.getElementById("lastUpdated").textContent = `Last packet #${last.seq} at ${new Date(last.ts_utc).toLocaleString()} · SD ${last.sd_ok ? "OK" : "OFF"} · BME280 ${last.bme_ok ? "OK" : "OFF"}`;
+
+  document.getElementById("kCum").textContent = last.cum_uae_clean;
+  document.getElementById("kWin").textContent = `Last window: ${last.uae_clean} clean / ${last.trig_total} trig`;
+  document.getElementById("kTemp").textContent = last.temp_c != null ? `${last.temp_c.toFixed(1)} °C` : "--";
+  document.getElementById("kRh").textContent = last.rh_pct != null ? `RH: ${last.rh_pct.toFixed(1)} %` : "BME280 offline";
+  document.getElementById("kVpd").textContent = last.vpd_kpa != null ? `${last.vpd_kpa.toFixed(2)} kPa` : "--";
+  document.getElementById("kNoise").textContent = `${last.noise_rms_mv.toFixed(1)} mVrms`;
+  document.getElementById("kDom").textContent = `Dom freq: ${last.dom_khz.toFixed(1)} kHz`;
+  document.getElementById("kRssi").textContent = `${last.rssi} dBm`;
+  document.getElementById("kSnr").textContent = `SNR: ${last.snr} dB`;
+
+  const labels = pts.map(p => fmtTime(p.ts_utc));
+  const commonOpts = { responsive:true, maintainAspectRatio:false, interaction:{ mode:"index", intersect:false } };
+
+  makeChart("cUae", {
+    type: "bar",
+    data: {
+      labels,
+      datasets: [
+        { label: "Clean UAE / window", data: pts.map(p => p.uae_clean), backgroundColor: "#5E8F3D", yAxisID: "y" },
+        { label: "Total Triggers", data: pts.map(p => p.trig_total), backgroundColor: "rgba(16,59,47,0.18)", yAxisID: "y" },
+        { type: "line", label: "Cumulative Clean UAE", data: pts.map(p => p.cum_uae_clean), borderColor: "#103B2F", borderWidth: 2, pointRadius: 2, yAxisID: "y1" }
+      ]
+    },
+    options: { ...commonOpts, scales: { y: { beginAtZero:true, title:{display:true, text:"Hits / window"} }, y1: { position:"right", beginAtZero:true, grid:{drawOnChartArea:false}, title:{display:true, text:"Cumulative"} } } }
+  });
+
+  makeChart("cEnv", {
+    type: "line",
+    data: {
+      labels,
+      datasets: [
+        { label: "VPD (kPa)", data: pts.map(p => p.vpd_kpa), borderColor: "#D97706", borderWidth: 2.5, pointRadius: 2, yAxisID: "y" },
+        { label: "Temp (°C)", data: pts.map(p => p.temp_c), borderColor: "#DC2626", borderWidth: 1.8, pointRadius: 1, yAxisID: "y1" },
+        { label: "RH (%)", data: pts.map(p => p.rh_pct), borderColor: "#2563EB", borderWidth: 1.5, borderDash:[4,4], pointRadius: 1, yAxisID: "y1" }
+      ]
+    },
+    options: { ...commonOpts, scales: { y: { beginAtZero:true, title:{display:true, text:"VPD (kPa)"} }, y1: { position:"right", grid:{drawOnChartArea:false}, title:{display:true, text:"°C / %RH"} } } }
+  });
+
+  makeChart("cHealth", {
+    type: "line",
+    data: {
+      labels,
+      datasets: [
+        { label: "Noise Floor (mVrms)", data: pts.map(p => p.noise_rms_mv), borderColor: "#103B2F", borderWidth: 2, pointRadius: 2, yAxisID: "y" },
+        { label: "RSSI (dBm)", data: pts.map(p => p.rssi), borderColor: "#7C3AED", borderWidth: 1.8, pointRadius: 2, yAxisID: "y1" }
+      ]
+    },
+    options: { ...commonOpts, scales: { y: { beginAtZero:true, title:{display:true, text:"mVrms"} }, y1: { position:"right", grid:{drawOnChartArea:false}, title:{display:true, text:"RSSI (dBm)"} } } }
+  });
+}
+
+async function refresh() {
+  if (!GIST_ID || GIST_ID.includes("PASTE_")) {
+    document.getElementById("statusPill").textContent = "Set GIST_ID in index.html";
+    return;
+  }
+  try {
+    const res = await fetch(`https://api.github.com/gists/${GIST_ID}`, { cache: "no-store" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const gist = await res.json();
+    const raw = gist.files?.["latest.json"]?.content || "{}";
+    render(JSON.parse(raw));
+  } catch (e) {
+    document.getElementById("statusPill").textContent = `Fetch error (${e.message})`;
+    document.getElementById("statusPill").className = "pill stale";
+  }
+}
+
+refresh();
+setInterval(refresh, POLL_MS);
+</script>
+</body>
+</html>
